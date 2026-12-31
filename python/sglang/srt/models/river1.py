@@ -39,6 +39,9 @@ from sglang.srt.runtime_context import get_model, get_parallel
 
 logger = logging.getLogger(__name__)
 
+# NCCL gathers and reduce-scatters around a ring, whose latency grows with the rank
+# count, while all-reduce has a tree. Up to this many rows the tree wins.
+SMALL_EXCHANGE_ROWS = int(os.environ.get("RIVER_SMALL_ROWS", 1024))
 SSMAX_LENGTH = 2048.0
 SSMAX_CLIP_DIVISOR = 3.0
 SSMAX_EXPONENT = 0.1
@@ -437,6 +440,27 @@ class River1MoE(nn.Module):
             num_tokens = max(counts)
         return -(-num_tokens // self.attn_tp_size)
 
+    def _all_gather_rows(self, local: torch.Tensor) -> torch.Tensor:
+        group, rows = get_parallel().tp_group, local.shape[0]
+        if self.tp_size * rows > SMALL_EXCHANGE_ROWS:
+            out = local.new_empty(self.tp_size * rows, local.shape[1])
+            group.all_gather_into_tensor(out, local)
+            return out
+        # Summed as integers over a zero buffer, which copies the bits exactly.
+        out = local.new_zeros(self.tp_size * rows, local.shape[1])
+        start = group.rank_in_group * rows
+        out[start : start + rows] = local
+        return group.all_reduce(out.view(torch.int32)).view(local.dtype)
+
+    def _reduce_scatter_rows(self, partial: torch.Tensor) -> torch.Tensor:
+        group, rows = get_parallel().tp_group, partial.shape[0] // self.tp_size
+        if partial.shape[0] > SMALL_EXCHANGE_ROWS:
+            out = partial.new_empty(rows, partial.shape[1])
+            group.reduce_scatter_tensor(out, partial)
+            return out
+        start = group.rank_in_group * rows
+        return group.all_reduce(partial)[start : start + rows]
+
     def _routed_experts(self, h: torch.Tensor, rows: int) -> torch.Tensor:
         """Expert output for this rank's valid rows ``h``, in hidden space."""
         c, k = self.config, self.config.num_experts_per_token
@@ -445,8 +469,8 @@ class River1MoE(nn.Module):
         packed = torch.zeros(
             rows, c.latent_dim + 3 * k, dtype=torch.bfloat16, device=h.device
         )
-        ids = (torch.arange(rows * k, device=h.device, dtype=torch.int32)).view(rows, k)
-        ids = ids % c.num_experts  # padding rows: spread out, with zero weight
+        # -1 is the MoE kernels' "no expert": padding rows cost no expert work.
+        ids = torch.full((rows, k), -1, device=h.device, dtype=torch.int32)
         if n:
             ids[:n], packed[:n, c.latent_dim : c.latent_dim + k] = self._route(h)
             packed[:n, : c.latent_dim] = _rms_norm(
@@ -454,9 +478,7 @@ class River1MoE(nn.Module):
             )
         packed[:, c.latent_dim + k :] = ids.view(torch.bfloat16)
         if self.tp_size > 1:
-            gathered = packed.new_empty(self.tp_size * rows, packed.shape[1])
-            get_parallel().tp_group.all_gather_into_tensor(gathered, packed)
-            packed = gathered
+            packed = self._all_gather_rows(packed)
         latent, weights, ids = packed.split([c.latent_dim, k, 2 * k], dim=-1)
         out = self.experts(
             latent.contiguous(),
@@ -467,9 +489,7 @@ class River1MoE(nn.Module):
             ),
         )
         if self.tp_size > 1:
-            local = out.new_empty(rows, c.latent_dim)
-            get_parallel().tp_group.reduce_scatter_tensor(local, out)
-            out = local
+            out = self._reduce_scatter_rows(out)
         return out[:n] @ self.w_latent_up
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
