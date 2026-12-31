@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 # NCCL gathers and reduce-scatters around a ring, whose latency grows with the rank
 # count, while all-reduce has a tree. Up to this many rows the tree wins.
 SMALL_EXCHANGE_ROWS = int(os.environ.get("RIVER_SMALL_ROWS", 1024))
+EXPERT_ROWS = 4096
 SSMAX_LENGTH = 2048.0
 SSMAX_CLIP_DIVISOR = 3.0
 SSMAX_EXPONENT = 0.1
@@ -461,6 +462,31 @@ class River1MoE(nn.Module):
         start = group.rank_in_group * rows
         return group.all_reduce(partial)[start : start + rows]
 
+    def _local_experts(
+        self, latent: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        """This rank's experts applied to all gathered rows; other routes add zero."""
+
+        def run(latent, weights, ids):
+            return self.experts(latent, StandardTopKOutput(weights, ids, None))
+
+        if (
+            latent.shape[0] <= SMALL_EXCHANGE_ROWS
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return run(latent, weights, ids)
+        # The MoE kernel's scratch holds every route of every row it is given, so
+        # hand it only the rows that reach a local expert, a bounded number at a time.
+        n = self.experts.num_local_experts
+        lo = self.experts.moe_ep_rank * n
+        out = torch.zeros_like(latent)
+        for rows in (
+            ((ids >= lo) & (ids < lo + n)).any(-1).nonzero()[:, 0].split(EXPERT_ROWS)
+        ):
+            if rows.numel():
+                out[rows] = run(latent[rows], weights[rows], ids[rows])
+        return out
+
     def _routed_experts(self, h: torch.Tensor, rows: int) -> torch.Tensor:
         """Expert output for this rank's valid rows ``h``, in hidden space."""
         c, k = self.config, self.config.num_experts_per_token
@@ -480,13 +506,10 @@ class River1MoE(nn.Module):
         if self.tp_size > 1:
             packed = self._all_gather_rows(packed)
         latent, weights, ids = packed.split([c.latent_dim, k, 2 * k], dim=-1)
-        out = self.experts(
+        out = self._local_experts(
             latent.contiguous(),
-            StandardTopKOutput(
-                topk_weights=weights.float().contiguous(),
-                topk_ids=ids.contiguous().view(torch.int32),
-                router_logits=None,
-            ),
+            weights.float().contiguous(),
+            ids.contiguous().view(torch.int32),
         )
         if self.tp_size > 1:
             out = self._reduce_scatter_rows(out)
