@@ -31,6 +31,7 @@ from sglang.srt.configs.inkling import (
     InklingModelConfig,
     InklingVisionConfig,
 )
+from sglang.srt.configs.river1 import River1Config
 from sglang.srt.configs.interns2_mobius import (
     InternS2MobiusConfig,
     InternS2MobiusTextConfig,
@@ -186,6 +187,7 @@ __all__ = [
     "InklingAudioConfig",
     "InklingMMConfig",
     "InklingModelConfig",
+    "River1Config",
     "InklingVisionConfig",
     "UnlimitedVLConfig",
     "Xing4_0Config",

@@ -1438,6 +1438,7 @@ class ModelConfig:
             "EmbeddingGemma2Model",
             "InklingForConditionalGeneration",
             "InklingForConditionalGenerationMTP",
+            "River1ForCausalLM",
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
@@ -2960,6 +2961,7 @@ def _is_listed_hybrid_swa_model(
         "MuseGlimmerForConditionalGeneration",
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
+        "River1ForCausalLM",
         "UnlimitedOCRForCausalLM",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
@@ -3071,7 +3073,10 @@ def get_hybrid_layer_ids(
             for i in range(hf_text_config.num_nextn_predict_layers)
             if i not in local_set
         ]
-    elif "InklingForConditionalGeneration" in model_architectures:
+    elif (
+        "InklingForConditionalGeneration" in model_architectures
+        or "River1ForCausalLM" in model_architectures
+    ):
         local_layer_ids = hf_text_config.local_layer_ids
         local_layer_id_set = set(local_layer_ids)
         assert len(local_layer_id_set) == len(local_layer_ids), (
