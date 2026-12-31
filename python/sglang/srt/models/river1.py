@@ -10,6 +10,7 @@ fake quantization of the projections) is not applied.
 """
 
 import enum
+import functools
 import json
 import logging
 import math
@@ -364,6 +365,21 @@ class River1Attention(nn.Module):
         return y
 
 
+@functools.cache
+def _cross_dp_group() -> Optional[torch.distributed.ProcessGroup]:
+    """The ranks holding this rank's attention-TP position in every DP group.
+    Collective over the TP group on first use."""
+    parallel = get_parallel()
+    tp = parallel.attn_tp_size
+    if parallel.attn_dp_size == 1 or tp == 1:
+        return None
+    ranks = parallel.tp_group.ranks
+    group, _ = torch.distributed.new_subgroups_by_enumeration(
+        [ranks[i::tp] for i in range(tp)], backend="nccl"
+    )
+    return group
+
+
 class River1MoE(nn.Module):
     """Latent MoE plus TP-sharded shared experts.
 
@@ -385,6 +401,7 @@ class River1MoE(nn.Module):
                 f"River-1 needs --ep-size equal to --tp-size, got "
                 f"{parallel.moe_ep_size} and {self.tp_size}"
             )
+        self.cross_dp_group = _cross_dp_group()
         h, latent = config.hidden_size, config.latent_dim
         self.norm = River1GatedNorm(config)
         self.router = _param(
@@ -445,8 +462,19 @@ class River1MoE(nn.Module):
         group, rows = get_parallel().tp_group, local.shape[0]
         if self.tp_size * rows > SMALL_EXCHANGE_ROWS:
             out = local.new_empty(self.tp_size * rows, local.shape[1])
-            group.all_gather_into_tensor(out, local)
-            return out
+            if self.cross_dp_group is None:
+                group.all_gather_into_tensor(out, local)
+                return out
+            # Across DP groups first, then inside this one. A DP group normally sits
+            # in one node, so each row crosses the network once and fans out on NVLink.
+            tp, dp = self.attn_tp_size, self.tp_size // self.attn_tp_size
+            peers = local.new_empty(dp * rows, local.shape[1])
+            torch.distributed.all_gather_into_tensor(
+                peers, local, group=self.cross_dp_group
+            )
+            get_parallel().attn_tp_group.all_gather_into_tensor(out, peers)
+            # [tp, dp, rows] back to the rank-major [dp, tp, rows].
+            return out.view(tp, dp, rows, -1).transpose(0, 1).flatten(0, 2)
         # Summed as integers over a zero buffer, which copies the bits exactly.
         out = local.new_zeros(self.tp_size * rows, local.shape[1])
         start = group.rank_in_group * rows
